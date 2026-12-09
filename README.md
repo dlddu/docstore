@@ -108,7 +108,12 @@ POST /_db/notes/_query  {"sql": "SELECT id, title FROM note WHERE score > ?", "p
   `{"$base64": "..."}`.
 - **`_exec`** with `params` runs one statement; without `params` it runs the
   whole text as a batch (`CREATE TABLE ...; CREATE INDEX ...;`).
-  `rows_affected` counts every row changed by the request.
+  `rows_affected` counts every row changed by the request, and
+  `last_insert_rowid` is the rowid of the last `INSERT` the request ran — 0
+  when it ran none, never a value left over from an earlier request (SQLite
+  keeps it per connection, through rollbacks, so it is cleared before each
+  `_exec`). An `INSERT` this request rolled back itself (`BEGIN; INSERT ...;
+  ROLLBACK;`) still shows here.
 - **One request, one unit of work.** A transaction still open when a request
   ends is rolled back and the request fails, so `BEGIN ... COMMIT` goes in one
   `_exec` batch. A failing batch rolls back its own transaction.

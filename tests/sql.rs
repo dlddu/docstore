@@ -374,3 +374,45 @@ async fn documents_and_databases_share_the_server() {
     let (s, _) = h.call(Method::GET, "/_cat/indices", None).await;
     assert_eq!(s, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn last_insert_rowid_belongs_to_the_request() {
+    let h = Harness::new();
+    notes(&h).await;
+    let insert =
+        |title: &str| json!({"sql": "INSERT INTO note (title) VALUES (?)", "params": [title]});
+
+    let (_, r) = h.exec("notes", insert("a")).await;
+    assert_eq!(r["last_insert_rowid"], 1);
+
+    // A later request that inserts nothing reports 0, not the earlier rowid.
+    let (s, r) = h
+        .exec(
+            "notes",
+            json!({"sql": "DELETE FROM note WHERE title = 'none'"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["last_insert_rowid"], 0, "{r}");
+
+    // A rolled-back insert must not leak into the next request either.
+    let (s, _) = h
+        .exec(
+            "notes",
+            json!({"sql": "BEGIN; INSERT INTO note (title) VALUES ('gone');"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    for sql in [
+        "DELETE FROM note WHERE title = 'gone'",
+        "DROP INDEX note_score",
+    ] {
+        let (s, r) = h.exec("notes", json!({ "sql": sql })).await;
+        assert_eq!(s, StatusCode::OK, "{sql}: {r}");
+        assert_eq!(r["last_insert_rowid"], 0, "{sql}: {r}");
+    }
+
+    // An insert still reports its own rowid; the rolled-back one (2) was never kept.
+    let (_, r) = h.exec("notes", insert("b")).await;
+    assert_eq!(r["last_insert_rowid"], 2);
+}
