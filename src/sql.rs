@@ -198,6 +198,7 @@ impl Databases {
         self.arm_timeout(&conn)?;
 
         let before = conn.total_changes();
+        reset_last_insert_rowid(&conn);
         let result = if req.params.is_some() {
             conn.prepare(&req.sql)
                 .and_then(|mut s| s.execute(rusqlite::params_from_iter(params.iter())))
@@ -262,6 +263,17 @@ fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
     // Databases are reachable only by name: no ATTACH of other files.
     conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
     Ok(conn)
+}
+
+/// SQLite keeps the last inserted rowid per connection, across requests and
+/// through rollbacks, so a DELETE would otherwise report the rowid of an
+/// earlier request's insert, even one that was rolled back. Clearing it
+/// before each `_exec` makes `last_insert_rowid` this request's own: the rowid
+/// of the last INSERT it ran, or 0 when it ran none.
+fn reset_last_insert_rowid(conn: &Connection) {
+    // SAFETY: the handle belongs to `conn`, which the caller holds locked for
+    // the whole call, and this setter only writes one integer on it.
+    unsafe { rusqlite::ffi::sqlite3_set_last_insert_rowid(conn.handle(), 0) }
 }
 
 /// Rolls back a transaction the request left open.
