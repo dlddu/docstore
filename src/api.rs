@@ -1,6 +1,7 @@
 //! HTTP surface: the subset of the OpenSearch REST API that the
 //! homelab-k3s-mcp `opensearch_*` tools use, plus a few read-only helpers for
-//! operations (single-document get, counts, index listing).
+//! operations (single-document get, counts, index listing), and the SQL
+//! databases of [`crate::sql`] under `/_db`.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -17,6 +18,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::error::ApiError;
 use crate::search::{Corpus, Query};
+use crate::sql::{self, Databases};
 use crate::store::{PutOutcome, Store};
 
 /// OpenSearch's default `index.max_result_window`.
@@ -26,8 +28,18 @@ const BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 type AppState = Arc<Store>;
 
+/// The document API alone.
 pub fn router(store: Arc<Store>) -> Router {
-    Router::new()
+    build(store, None)
+}
+
+/// The document API plus the SQL databases under `/_db`.
+pub fn router_with_db(store: Arc<Store>, dbs: Arc<Databases>) -> Router {
+    build(store, Some(dbs))
+}
+
+fn build(store: Arc<Store>, dbs: Option<Arc<Databases>>) -> Router {
+    let docs: Router = Router::new()
         .route("/", get(root))
         .route("/healthz", get(healthz))
         .route("/_search", get(search_all).post(search_all))
@@ -42,10 +54,14 @@ pub fn router(store: Arc<Store>) -> Router {
             "/{index}/_doc/{id}",
             get(get_doc).put(put_doc).post(put_doc).delete(delete_doc),
         )
-        .fallback(not_found)
+        .with_state(store);
+    let app = match dbs {
+        Some(dbs) => docs.merge(sql::routes(dbs)),
+        None => docs,
+    };
+    app.fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(TraceLayer::new_for_http())
-        .with_state(store)
 }
 
 async fn root() -> Json<Value> {

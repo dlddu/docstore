@@ -9,6 +9,10 @@ out of proportion to a few hundred notes.
 It is **not** a general OpenSearch replacement: no mappings, aggregations,
 bulk API, or query DSL beyond `simple_query_string` / `match_all`.
 
+Next to the documents it also keeps named **SQL databases** (SQLite files on
+the same volume) for data that wants tables rather than search; see
+[SQL databases](#sql-databases).
+
 ## API
 
 | Method | Path | Behaviour |
@@ -21,6 +25,9 @@ bulk API, or query DSL beyond `simple_query_string` / `match_all`.
 | `GET` | `/_count`, `/{index}/_count` | `{"count": n}` |
 | `GET` | `/_cat/indices` | `[{"index", "docs.count"}]` |
 | `POST`/`GET` | `/_refresh`, `/{index}/_refresh` | No-op (writes are already visible); accepted so OpenSearch clients run unchanged |
+| `GET` | `/_db` | `[{"database", "size_bytes"}]` |
+| `POST` | `/_db/{name}/_query` | One read-only statement → rows (see [SQL databases](#sql-databases)) |
+| `POST` | `/_db/{name}/_exec` | One statement with `params`, or a batch without → `{"rows_affected", "last_insert_rowid"}` |
 | `GET` | `/healthz`, `/` | Liveness / version |
 
 Errors use the OpenSearch shape `{"error": {"type", "reason"}, "status"}`.
@@ -77,10 +84,52 @@ Known differences (not compared):
   answers with an `index_not_found_exception` body rather than
   `{"result": "not_found"}`.
 
+## SQL databases
+
+A database is one SQLite file named in the path (`[a-z0-9_-]`, up to 64
+characters, starting with a letter or digit). `_exec` creates it on first use;
+`_query` on a database that does not exist is `404 database_not_found_exception`.
+`/_db` cannot collide with an index, as index names never start with `_`.
+
+Body for both: `{"sql": "...", "params": [...]}`, plus `"max_rows"` for
+`_query`. Parameters bind positionally to `?`/`?N`: strings as text, integers
+and floats as numbers, booleans as 0/1, `null` as NULL, arrays and objects as
+their JSON text (so `json_extract` works on them).
+
+```
+POST /_db/notes/_query  {"sql": "SELECT id, title FROM note WHERE score > ?", "params": [1]}
+→ {"took": 0, "columns": ["id", "title"], "rows": [[1, "a"]], "row_count": 1, "truncated": false}
+```
+
+- **`_query`** runs exactly one statement, and only one that does not write
+  (`sqlite3_stmt_readonly`). Up to `max_rows` rows (default 1 000, at most
+  10 000) and about 1 MiB of rows come back; `truncated` says whether more
+  were left. Integers and reals are JSON numbers, text is a string, blobs are
+  `{"$base64": "..."}`.
+- **`_exec`** with `params` runs one statement; without `params` it runs the
+  whole text as a batch (`CREATE TABLE ...; CREATE INDEX ...;`).
+  `rows_affected` counts every row changed by the request.
+- **One request, one unit of work.** A transaction still open when a request
+  ends is rolled back and the request fails, so `BEGIN ... COMMIT` goes in one
+  `_exec` batch. A failing batch rolls back its own transaction.
+- A statement is interrupted after 30 s (`504 timeout_exception`). Constraint
+  violations are `409 constraint_violation_exception`, a locked database
+  `503 database_busy_exception`, other SQL errors `400 sql_exception` with
+  SQLite's message.
+- `ATTACH` is disabled; a database reaches only its own file.
+
+Each database has one connection, used by one request at a time, set up for
+the NFS (EFS) volume: `journal_mode=DELETE` (WAL needs shared memory between
+processes, which NFS does not provide; the mode is set and read back on every
+open), `synchronous=FULL` (the only durable level with a rollback journal),
+`busy_timeout=5000`, `foreign_keys=ON`, and `temp_store=MEMORY` since the root
+file system is read-only.
+
 ## Storage
 
 ```
 $DATA_DIR/indices/<index>/<percent-encoded id>.json   # {"_index","_id","_source"}
+$DATA_DIR/sql/<database>.sqlite                       # SQL databases
 ```
 
 Each write goes to a temp file, is fsync-ed and renamed into place, so a crash
@@ -88,7 +137,10 @@ never leaves a torn document. All documents are loaded into memory at start-up
 (milliseconds for thousands of documents). Run **one** replica: the process
 owns its directory and does not coordinate with other writers.
 
-Backups are plain files: `tar` the data directory.
+Backups are plain files: `tar` the data directory. For a consistent copy of a
+database while the server runs, copy it with SQLite's backup API or
+`VACUUM INTO` (for example from a one-off pod mounting the volume read-only),
+or stop the server first.
 
 To move documents between docstore and OpenSearch in either direction (each
 side optionally basic or SigV4 `es`/`aoss` authenticated), use

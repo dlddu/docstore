@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use docstore::{api, store::Store};
+use docstore::{api, sql::Databases, store::Store};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -31,11 +31,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "store loaded"
     );
 
+    let dbs = Databases::open(&data_dir)?;
+    tracing::info!(databases = dbs.list()?.len(), "sql databases found");
+
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "listening");
-    axum::serve(listener, api::router(Arc::new(store)))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    axum::serve(
+        listener,
+        api::router_with_db(Arc::new(store), Arc::new(dbs)),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await?;
     Ok(())
 }
 
