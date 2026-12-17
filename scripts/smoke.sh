@@ -61,6 +61,8 @@ expect 200 POST /_db/smoke/_exec  '{"sql":"CREATE TABLE IF NOT EXISTS t (k TEXT 
 expect 200 POST /_db/smoke/_exec  '{"sql":"INSERT INTO t VALUES (?, ?)","params":["a",1]}'
 expect 409 POST /_db/smoke/_exec  '{"sql":"INSERT INTO t VALUES (?, ?)","params":["a",2]}'
 expect 404 POST /_db/missing/_query '{"sql":"SELECT 1"}'
+expect 201 PUT  /_tenant/smoke-a/smoke/_doc/one '{"title":"tenant smoke"}'
+expect 404 POST /_tenant/smoke-a/_db/smoke/_query '{"sql":"SELECT 1"}'
 
 echo "restarting server"
 bash -c "$RESTART"
@@ -76,4 +78,8 @@ expect 200 POST /_db/smoke/_query '{"sql":"SELECT k, v FROM t"}'
 grep -q '"rows":\[\["a",1\]\]' /tmp/smoke-body
 expect 200 GET /_db
 grep -q '"database":"smoke"' /tmp/smoke-body
+expect 200 GET /_tenant/smoke-a/smoke/_count
+grep -q '"count":1' /tmp/smoke-body
+expect 200 GET /_tenant
+grep -q '"tenant":"smoke-a"' /tmp/smoke-body
 echo "smoke test passed"

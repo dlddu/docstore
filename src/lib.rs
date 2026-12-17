@@ -8,3 +8,4 @@ pub mod error;
 pub mod search;
 pub mod sql;
 pub mod store;
+pub mod tenant;

@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use docstore::{api, sql::Databases, store::Store};
+use docstore::{api, tenant::Tenants};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -19,29 +19,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()?;
 
     let started = std::time::Instant::now();
-    let store = Store::open(&data_dir)?;
-    let (indices, docs) = store.with_indices(None, |s| {
-        (s.len(), s.iter().map(|(_, d)| d.len()).sum::<usize>())
-    })?;
+    let tenants = Tenants::open(&data_dir)?;
+    for (tenant, usage) in tenants.list()? {
+        tracing::info!(
+            tenant,
+            indices = usage.indices,
+            docs = usage.docs,
+            databases = usage.databases.len(),
+            "tenant loaded"
+        );
+    }
     tracing::info!(
         data_dir,
-        indices,
-        docs,
         load_ms = started.elapsed().as_millis() as u64,
         "store loaded"
     );
 
-    let dbs = Databases::open(&data_dir)?;
-    tracing::info!(databases = dbs.list()?.len(), "sql databases found");
-
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "listening");
-    axum::serve(
-        listener,
-        api::router_with_db(Arc::new(store), Arc::new(dbs)),
-    )
-    .with_graceful_shutdown(shutdown())
-    .await?;
+    axum::serve(listener, api::router_with_tenants(Arc::new(tenants)))
+        .with_graceful_shutdown(shutdown())
+        .await?;
     Ok(())
 }
 

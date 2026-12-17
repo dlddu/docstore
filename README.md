@@ -28,6 +28,8 @@ the same volume) for data that wants tables rather than search; see
 | `GET` | `/_db` | `[{"database", "size_bytes"}]` |
 | `POST` | `/_db/{name}/_query` | One read-only statement → rows (see [SQL databases](#sql-databases)) |
 | `POST` | `/_db/{name}/_exec` | One statement with `params`, or a batch without → `{"rows_affected", "last_insert_rowid"}` |
+| any | `/_tenant/{tenant}/<path>` | Any path above, in that tenant's own data (see [Tenants](#tenants)) |
+| `GET` | `/_tenant` | `[{"tenant", "indices", "docs", "databases": [name, ...]}]` |
 | `GET` | `/healthz`, `/` | Liveness / version |
 
 Errors use the OpenSearch shape `{"error": {"type", "reason"}, "status"}`.
@@ -106,6 +108,8 @@ POST /_db/notes/_query  {"sql": "SELECT id, title FROM note WHERE score > ?", "p
   10 000) and about 1 MiB of rows come back; `truncated` says whether more
   were left. Integers and reals are JSON numbers, text is a string, blobs are
   `{"$base64": "..."}`.
+  `PRAGMA`s that set something are refused, as they would change the
+  connection later requests use.
 - **`_exec`** with `params` runs one statement; without `params` it runs the
   whole text as a batch (`CREATE TABLE ...; CREATE INDEX ...;`).
   `rows_affected` counts every row changed by the request, and
@@ -116,7 +120,8 @@ POST /_db/notes/_query  {"sql": "SELECT id, title FROM note WHERE score > ?", "p
   ROLLBACK;`) still shows here.
 - **One request, one unit of work.** A transaction still open when a request
   ends is rolled back and the request fails, so `BEGIN ... COMMIT` goes in one
-  `_exec` batch. A failing batch rolls back its own transaction.
+  `_exec` batch. A failing batch rolls back its own transaction. A `PRAGMA`
+  setting holds until the end of its `_exec` and is then undone.
 - A statement is interrupted after 30 s (`504 timeout_exception`). Constraint
   violations are `409 constraint_violation_exception`, a locked database
   `503 database_busy_exception`, other SQL errors `400 sql_exception` with
@@ -130,12 +135,38 @@ open), `synchronous=FULL` (the only durable level with a rollback journal),
 `busy_timeout=5000`, `foreign_keys=ON`, and `temp_store=MEMORY` since the root
 file system is read-only.
 
+## Tenants
+
+Indices and SQL databases exist once per tenant. `/_tenant/{tenant}/<path>`
+serves `<path>` from that tenant: searches, counts and listings see only its
+data, and the same index, id or database name in two tenants is two things. A
+path without the prefix is the `default` tenant's.
+
+```
+PUT  /_tenant/team-a/notes/_doc/1        {"title": "..."}
+POST /_tenant/team-a/_db/ledger/_query   {"sql": "SELECT ..."}
+```
+
+Names are 1-64 of `[a-z0-9_-]`, not starting with `-`; anything else is
+`400 invalid_tenant_name_exception`. A tenant needs no setup: it appears on its
+first write, and until then reads as an empty server.
+
+This is separation, not access control: docstore authenticates nobody, so any
+client that can reach it can name any tenant. homelab-k3s-mcp decides the tenant
+of each `opensearch_*` / `db_*` call from who is calling. The tenant is in the
+path, not a header, so that a server without tenants (an older docstore,
+OpenSearch) answers with an error instead of ignoring it and mixing the data.
+
 ## Storage
 
 ```
 $DATA_DIR/indices/<index>/<percent-encoded id>.json   # {"_index","_id","_source"}
 $DATA_DIR/sql/<database>.sqlite                       # SQL databases
+$DATA_DIR/tenants/<tenant>/{indices,sql}/...          # the same, per tenant
 ```
+
+The first two are the `default` tenant, so data written before tenants existed
+stays where it is.
 
 Each write goes to a temp file, is fsync-ed and renamed into place, so a crash
 never leaves a torn document. All documents are loaded into memory at start-up
@@ -150,7 +181,8 @@ or stop the server first.
 To move documents between docstore and OpenSearch in either direction (each
 side optionally basic or SigV4 `es`/`aoss` authenticated), use
 `scripts/copy_documents.py`; it copies every document with its index and id
-and reads each one back to verify. It is stdlib-only, so it runs as a bare
+and reads each one back to verify. A docstore URL ending in `/_tenant/<tenant>`
+copies that tenant only. It is stdlib-only, so it runs as a bare
 `python:3.12-slim` Job.
 
 ## Configuration
