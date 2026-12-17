@@ -4,6 +4,7 @@
 
 pub mod analysis;
 pub mod api;
+pub mod auth;
 pub mod error;
 pub mod search;
 pub mod sql;

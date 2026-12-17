@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use docstore::{api, tenant::Tenants};
+use docstore::{api, auth, auth::BasicAuth, tenant::Tenants};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -17,6 +17,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listen: SocketAddr = std::env::var("LISTEN_ADDR")
         .unwrap_or_else(|_| "0.0.0.0:9200".into())
         .parse()?;
+    let auth = BasicAuth::from_vars(|name| std::env::var_os(name))?;
 
     let started = std::time::Instant::now();
     let tenants = Tenants::open(&data_dir)?;
@@ -35,9 +36,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "store loaded"
     );
 
+    let mut app = api::router_with_tenants(Arc::new(tenants));
+    match auth {
+        Some(auth) => {
+            app = auth::protect(app, auth);
+            tracing::info!("basic auth required");
+        }
+        None => tracing::warn!("no credential configured, serving anyone who can connect"),
+    }
+
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "listening");
-    axum::serve(listener, api::router_with_tenants(Arc::new(tenants)))
+    axum::serve(listener, app)
         .with_graceful_shutdown(shutdown())
         .await?;
     Ok(())

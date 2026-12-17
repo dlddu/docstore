@@ -31,4 +31,19 @@ patches:
           name: data
           persistentVolumeClaim:
             claimName: docstore-e2e-data
+  # 인증을 켠 채로 시험한다. 값은 test.yml 의 AUTH 와 같아야 한다(일회성 kind 전용, 비밀 아님).
+  - target:
+      kind: Deployment
+      name: docstore
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: AUTH_USERNAME
+          value: e2e
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: AUTH_PASSWORD
+          value: e2e-only
 # (CI 가 여기에 images: 를 덧붙인다 — 이 줄 아래에 다른 키를 두지 말 것)

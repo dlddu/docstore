@@ -10,8 +10,9 @@
 //! tenants (an older docstore, OpenSearch) refuses the request instead of
 //! ignoring the header and mixing everybody's data.
 //!
-//! docstore authenticates nobody. Which tenant a caller may use is decided by
-//! whoever calls it (homelab-k3s-mcp).
+//! Tenants are separation, not access control: whoever may call docstore at all
+//! ([`crate::auth`]) can name any tenant. Which one a user gets is decided by the
+//! caller (homelab-k3s-mcp).
 
 use std::collections::BTreeMap;
 use std::fs;
