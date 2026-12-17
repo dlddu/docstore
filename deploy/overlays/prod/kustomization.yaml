@@ -20,3 +20,35 @@ patches:
           name: data
           persistentVolumeClaim:
             claimName: docstore-data
+  # 인증을 켠다. Secret 은 flux-cd-apps apps/docstore 의 ExternalSecret(SSM /flux-cd/docstore/auth)이
+  # 만든다. optional 로 두지 않는다: Secret 이 없으면 열린 채로 뜨는 대신 파드가 서지 않아야 한다.
+  # password-previous 는 비밀번호를 교체하는 동안에만 있다.
+  - target:
+      kind: Deployment
+      name: docstore
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: AUTH_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: docstore-auth
+              key: username
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: AUTH_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: docstore-auth
+              key: password
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: AUTH_PASSWORD_PREVIOUS
+          valueFrom:
+            secretKeyRef:
+              name: docstore-auth
+              key: password-previous
+              optional: true

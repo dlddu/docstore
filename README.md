@@ -203,6 +203,10 @@ refusals are logged. With neither set, docstore serves anyone who can connect
 and logs a warning at start-up. Setting only one of them, or an empty value, is
 an error at start-up, so a broken Secret never turns authentication off.
 
+Production has it on (`deploy/overlays/prod`), from the Secret `docstore-auth` that
+flux-cd-apps syncs from SSM `/flux-cd/docstore/auth`; the pod does not start
+without that Secret.
+
 It is one shared credential for one client, homelab-k3s-mcp, sent in the clear
 like the rest of the traffic: keep docstore inside the cluster either way.
 
