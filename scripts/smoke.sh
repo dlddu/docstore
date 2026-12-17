@@ -9,7 +9,12 @@
 #       Against a server that is already running (CI: kind e2e in test.yml).
 #       RESTART must restart the server while keeping its data volume;
 #       LOGS prints server logs when an expectation fails.
+#   AUTH=<user>:<password> in either form: the server requires this credential
+#       (the local form starts it that way). Also checks that it is refused
+#       without it. Unset: the server runs without authentication.
 set -euo pipefail
+
+AUTH="${AUTH:-}"
 
 if [ -z "${BASE:-}" ]; then
   IMAGE="${1:?usage: scripts/smoke.sh <image>  |  BASE=<url> RESTART=<cmd> scripts/smoke.sh}"
@@ -26,7 +31,9 @@ if [ -z "${BASE:-}" ]; then
   docker volume create "$VOL" >/dev/null
   # The image runs as nonroot; give the volume to that uid like an EFS access point would.
   docker run --rm -v "$VOL:/data" busybox chown 65532:65532 /data
-  docker run -d --name "$NAME" -p "${PORT}:9200" -v "$VOL:/data" "$IMAGE" >/dev/null
+  env=()
+  [ -n "$AUTH" ] && env+=(-e "AUTH_USERNAME=${AUTH%%:*}" -e "AUTH_PASSWORD=${AUTH#*:}")
+  docker run -d --name "$NAME" -p "${PORT}:9200" -v "$VOL:/data" "${env[@]}" "$IMAGE" >/dev/null
 else
   : "${RESTART:?RESTART is required when BASE is set}"
   LOGS="${LOGS:-true}"
@@ -45,6 +52,7 @@ wait_healthy() {
 expect() { # expect <expected-status> <method> <path> [json-body]
   local want="$1" method="$2" path="$3" body="${4:-}"
   local args=(-sS -o /tmp/smoke-body -w '%{http_code}' -X "$method" "$BASE$path")
+  [ -n "$AUTH" ] && args+=(-u "$AUTH")
   [ -n "$body" ] && args+=(-H 'Content-Type: application/json' -d "$body")
   local got; got=$(curl "${args[@]}")
   echo "$method $path -> $got $(head -c 300 /tmp/smoke-body)"
@@ -52,6 +60,12 @@ expect() { # expect <expected-status> <method> <path> [json-body]
 }
 
 wait_healthy
+if [ -n "$AUTH" ]; then
+  good="$AUTH"
+  AUTH="" expect 401 GET /_count
+  AUTH="" expect 401 GET /_tenant/_system/_db
+  AUTH="${good}x" expect 401 PUT /smoke/_doc/refused '{"title":"refused"}'
+fi
 expect 201 PUT  /smoke/_doc/one '{"title":"hello smoke","tags":["ci"]}'
 expect 200 PUT  /smoke/_doc/one '{"title":"hello again smoke","tags":["ci"]}'
 expect 201 POST /smoke/_doc     '{"title":"auto id"}'

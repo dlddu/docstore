@@ -30,7 +30,7 @@ the same volume) for data that wants tables rather than search; see
 | `POST` | `/_db/{name}/_exec` | One statement with `params`, or a batch without → `{"rows_affected", "last_insert_rowid"}` |
 | any | `/_tenant/{tenant}/<path>` | Any path above, in that tenant's own data (see [Tenants](#tenants)) |
 | `GET` | `/_tenant` | `[{"tenant", "indices", "docs", "databases": [name, ...]}]` |
-| `GET` | `/healthz`, `/` | Liveness / version |
+| `GET` | `/healthz`, `/` | Liveness / version (`/healthz` never needs a credential) |
 
 Errors use the OpenSearch shape `{"error": {"type", "reason"}, "status"}`.
 Index names follow OpenSearch rules (lowercase, no `\/*?"<>| ,#:`, no leading
@@ -151,8 +151,8 @@ Names are 1-64 of `[a-z0-9_-]`, not starting with `-`; anything else is
 `400 invalid_tenant_name_exception`. A tenant needs no setup: it appears on its
 first write, and until then reads as an empty server.
 
-This is separation, not access control: docstore authenticates nobody, so any
-client that can reach it can name any tenant. homelab-k3s-mcp decides the tenant
+This is separation, not access control: any client that may call docstore at all
+(see [Authentication](#authentication)) can name any tenant. homelab-k3s-mcp decides the tenant
 of each `opensearch_*` / `db_*` call from who is calling. The tenant is in the
 path, not a header, so that a server without tenants (an older docstore,
 OpenSearch) answers with an error instead of ignoring it and mixing the data.
@@ -192,8 +192,23 @@ copies that tenant only. It is stdlib-only, so it runs as a bare
 | `DATA_DIR` | `/data` | Store root |
 | `LISTEN_ADDR` | `0.0.0.0:9200` | HTTP listen address |
 | `RUST_LOG` | `info` | Log filter (JSON logs to stdout) |
+| `AUTH_USERNAME`, `AUTH_PASSWORD` | unset | Credential every request must carry |
+| `AUTH_PASSWORD_PREVIOUS` | unset | A second accepted password, while replacing the first |
 
-There is no authentication; expose it only inside the cluster.
+### Authentication
+
+With `AUTH_USERNAME` and `AUTH_PASSWORD` set, every request except `/healthz`
+needs them as HTTP basic auth; anything else is `401 security_exception`, and
+refusals are logged. With neither set, docstore serves anyone who can connect
+and logs a warning at start-up. Setting only one of them, or an empty value, is
+an error at start-up, so a broken Secret never turns authentication off.
+
+It is one shared credential for one client, homelab-k3s-mcp, sent in the clear
+like the rest of the traffic: keep docstore inside the cluster either way.
+
+To replace the password: set the new one as `AUTH_PASSWORD` and the old one as
+`AUTH_PASSWORD_PREVIOUS`, restart docstore, switch the client, then remove
+`AUTH_PASSWORD_PREVIOUS`.
 
 ## Development
 
@@ -201,6 +216,7 @@ There is no authentication; expose it only inside the cluster.
 cargo test
 cargo clippy --all-targets -- -D warnings
 ./scripts/smoke.sh <image>   # container test with a volume and a restart
+AUTH=user:password ./scripts/smoke.sh <image>   # the same, with authentication on
 python3 tests/compat/compat.py <opensearch-url> <docstore-url>
 ```
 
@@ -213,7 +229,8 @@ runs `test.yml` against that exact image:
 - `fmt + clippy + test`
 - `OpenSearch compatibility` — `tests/compat/compat.py` against a real OpenSearch
 - `e2e (kind)` — deploys `deploy/overlays/e2e` with the published image and runs
-  `scripts/smoke.sh` over HTTP, including a pod restart on a persistent volume
+  `scripts/smoke.sh` over HTTP with authentication on, including a pod restart on
+  a persistent volume
 
 Tests do not run again on `main`. A push to `main` that touches the image
 (`Dockerfile`, `Cargo.*`, `src/`) or the production manifests (`deploy/base`,

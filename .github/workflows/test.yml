@@ -136,6 +136,8 @@ jobs:
       - name: Smoke — HTTP scenario with a restart
         env:
           BASE: http://127.0.0.1:18080
+          # deploy/overlays/e2e 가 켜 둔 인증 값.
+          AUTH: e2e:e2e-only
           RESTART: >-
             kubectl rollout restart deploy/docstore &&
             kubectl rollout status deploy/docstore --timeout=180s &&
