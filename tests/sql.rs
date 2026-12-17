@@ -416,3 +416,61 @@ async fn last_insert_rowid_belongs_to_the_request() {
     let (_, r) = h.exec("notes", insert("b")).await;
     assert_eq!(r["last_insert_rowid"], 2);
 }
+
+#[tokio::test]
+async fn query_cannot_change_the_connection_others_use() {
+    let h = Harness::new();
+    let ddl = "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (p REFERENCES p (id));";
+    h.exec("s", json!({"sql": ddl})).await;
+    for sql in [
+        "PRAGMA query_only = ON",
+        "PRAGMA foreign_keys(0)",
+        "pragma main.writable_schema = 1",
+    ] {
+        let (status, resp) = h.query("s", json!({"sql": sql})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{sql}: {resp}");
+    }
+    let (status, resp) = h
+        .exec("s", json!({"sql": "INSERT INTO p VALUES (1)"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (status, _) = h
+        .exec("s", json!({"sql": "INSERT INTO c VALUES (99)"}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    for sql in [
+        "PRAGMA table_info(c)",
+        "PRAGMA foreign_keys",
+        "SELECT name FROM pragma_table_info('c')",
+    ] {
+        let (status, resp) = h.query("s", json!({"sql": sql})).await;
+        assert_eq!(status, StatusCode::OK, "{sql}: {resp}");
+        assert_eq!(resp["row_count"], 1, "{sql}: {resp}");
+    }
+}
+
+#[tokio::test]
+async fn exec_settings_end_with_the_request() {
+    let h = Harness::new();
+    let ddl = "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (p REFERENCES p (id));";
+    h.exec("s", json!({"sql": ddl})).await;
+    // Within one batch the setting holds, as a table rebuild needs.
+    let (status, resp) = h
+        .exec(
+            "s",
+            json!({"sql": "PRAGMA foreign_keys = OFF; INSERT INTO c VALUES (1);"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (status, _) = h
+        .exec("s", json!({"sql": "INSERT INTO c VALUES (2)"}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    h.exec("s", json!({"sql": "PRAGMA query_only = ON"})).await;
+    let (status, resp) = h
+        .exec("s", json!({"sql": "INSERT INTO p VALUES (1)"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+}

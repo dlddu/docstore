@@ -74,16 +74,18 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens (creating if needed) the store rooted at `root` and loads every
-    /// document into memory. Stray temporary files from an interrupted write
-    /// are removed.
+    /// Opens the store rooted at `root` and loads every document into memory.
+    /// A store with no files yet is empty; directories appear with the first
+    /// write. Stray temporary files from an interrupted write are removed.
     pub fn open(root: impl Into<PathBuf>) -> std::io::Result<Store> {
         let root = root.into();
-        let indices_dir = root.join("indices");
-        fs::create_dir_all(&indices_dir)?;
-
         let mut indices = Indices::new();
-        for entry in fs::read_dir(&indices_dir)? {
+        let entries = match fs::read_dir(root.join("indices")) {
+            Ok(entries) => Some(entries),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        for entry in entries.into_iter().flatten() {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
                 continue;

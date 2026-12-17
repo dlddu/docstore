@@ -1,25 +1,29 @@
 //! HTTP surface: the subset of the OpenSearch REST API that the
 //! homelab-k3s-mcp `opensearch_*` tools use, plus a few read-only helpers for
 //! operations (single-document get, counts, index listing), and the SQL
-//! databases of [`crate::sql`] under `/_db`.
+//! databases of [`crate::sql`] under `/_db`. [`router_with_tenants`] serves
+//! all of it once per tenant ([`crate::tenant`]).
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::uri::PathAndQuery;
+use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use tower::ServiceExt;
 use tower_http::trace::TraceLayer;
 
 use crate::error::ApiError;
 use crate::search::{Corpus, Query};
 use crate::sql::{self, Databases};
 use crate::store::{PutOutcome, Store};
+use crate::tenant::{self, Tenants};
 
 /// OpenSearch's default `index.max_result_window`.
 pub const MAX_RESULT_WINDOW: usize = 10_000;
@@ -30,12 +34,86 @@ type AppState = Arc<Store>;
 
 /// The document API alone.
 pub fn router(store: Arc<Store>) -> Router {
-    build(store, None)
+    layered(build(store, None))
 }
 
 /// The document API plus the SQL databases under `/_db`.
 pub fn router_with_db(store: Arc<Store>, dbs: Arc<Databases>) -> Router {
+    layered(build(store, Some(dbs)))
+}
+
+/// Every tenant's API: `/_tenant/{name}/<path>` is `<path>` of that tenant,
+/// any other path the default tenant's. `GET /_tenant` lists them.
+pub fn router_with_tenants(tenants: Arc<Tenants>) -> Router {
+    // The dispatch is the fallback, not a `/_tenant/{name}/{*rest}` route:
+    // axum adds a route's path parameters to those of the router it hands the
+    // request to, which would then see `name` and `rest` next to its own.
+    layered(
+        Router::new()
+            .route("/_tenant", get(list_tenants))
+            .fallback(dispatch)
+            .with_state(tenants),
+    )
+}
+
+/// One tenant's API, without the layers the outer router already applies.
+pub(crate) fn tenant_router(store: Arc<Store>, dbs: Arc<Databases>) -> Router {
     build(store, Some(dbs))
+}
+
+fn layered(app: Router) -> Router {
+    app.layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(TraceLayer::new_for_http())
+}
+
+async fn list_tenants(State(tenants): State<Arc<Tenants>>) -> Result<Json<Value>, ApiError> {
+    let rows = tokio::task::spawn_blocking(move || tenants.list())
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
+    Ok(Json(Value::Array(
+        rows.into_iter()
+            .map(|(name, u)| {
+                json!({"tenant": name, "indices": u.indices, "docs": u.docs, "databases": u.databases})
+            })
+            .collect(),
+    )))
+}
+
+async fn dispatch(
+    State(tenants): State<Arc<Tenants>>,
+    mut req: Request,
+) -> Result<Response, ApiError> {
+    let name = match split_tenant(req.uri())? {
+        Some((name, uri)) => {
+            *req.uri_mut() = uri;
+            name
+        }
+        None => tenant::DEFAULT.to_string(),
+    };
+    let tenant = tokio::task::spawn_blocking(move || tenants.get(&name))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
+    match tenant.router.clone().oneshot(req).await {
+        Ok(resp) => Ok(resp),
+        Err(never) => match never {},
+    }
+}
+
+/// Splits `/_tenant/{name}/<path>?<query>` into the name and the URI of the
+/// rest, whose percent-encoding is kept as sent (document ids may hold `%2F`).
+fn split_tenant(uri: &Uri) -> Result<Option<(String, Uri)>, ApiError> {
+    let Some(rest) = uri.path().strip_prefix("/_tenant/") else {
+        return Ok(None);
+    };
+    let (name, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let target = match uri.query() {
+        Some(q) => format!("/{path}?{q}"),
+        None => format!("/{path}"),
+    };
+    let target: PathAndQuery = target
+        .parse()
+        .map_err(|e| ApiError::bad_request("illegal_argument_exception", format!("{e}")))?;
+    Ok(Some((name.to_string(), Uri::from(target))))
 }
 
 fn build(store: Arc<Store>, dbs: Option<Arc<Databases>>) -> Router {
@@ -60,8 +138,6 @@ fn build(store: Arc<Store>, dbs: Option<Arc<Databases>>) -> Router {
         None => docs,
     };
     app.fallback(not_found)
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .layer(TraceLayer::new_for_http())
 }
 
 async fn root() -> Json<Value> {

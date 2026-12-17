@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
@@ -57,10 +59,10 @@ pub struct Databases {
 }
 
 impl Databases {
-    /// Creates `<root>/sql` if needed. Databases are opened on first use.
+    /// Databases are opened on first use; `<root>/sql` appears with the first
+    /// one created.
     pub fn open(root: impl AsRef<Path>) -> std::io::Result<Databases> {
         let dir = root.as_ref().join(DIR);
-        fs::create_dir_all(&dir)?;
         Ok(Databases {
             dir,
             timeout: STATEMENT_TIMEOUT,
@@ -77,7 +79,12 @@ impl Databases {
     /// Names of the databases on disk, sorted.
     pub fn list(&self) -> Result<Vec<(String, u64)>, ApiError> {
         let mut out = Vec::new();
-        for entry in fs::read_dir(&self.dir).map_err(ApiError::io)? {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(ApiError::io(e)),
+        };
+        for entry in entries {
             let entry = entry.map_err(ApiError::io)?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some(EXT) {
@@ -112,6 +119,7 @@ impl Databases {
         if !create && !path.exists() {
             return Err(database_not_found(name));
         }
+        fs::create_dir_all(&self.dir).map_err(ApiError::io)?;
         let conn = open_connection(&path)
             .map_err(|e| ApiError::internal(format!("cannot open database [{name}]: {e}")))?;
         let conn = Arc::new(Mutex::new(conn));
@@ -137,7 +145,13 @@ impl Databases {
         let conn = lock(&conn);
         self.arm_timeout(&conn)?;
 
-        let mut stmt = conn.prepare(&req.sql).map_err(sql_error)?;
+        // `stmt.readonly()` is about the file, not the connection: SQLite calls
+        // `PRAGMA query_only = ON` read-only and applies it while preparing.
+        conn.authorizer(Some(refuse_settings)).map_err(sql_error)?;
+        let prepared = conn.prepare(&req.sql);
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .map_err(sql_error)?;
+        let mut stmt = prepared.map_err(sql_error)?;
         if !stmt.readonly() {
             return Err(ApiError::bad_request(
                 "illegal_argument_exception",
@@ -194,11 +208,38 @@ impl Databases {
         }
         let params = bind_params(req.params.as_deref())?;
         let conn = self.connection(name, true)?;
-        let conn = lock(&conn);
-        self.arm_timeout(&conn)?;
+        let mut conn = lock(&conn);
+        let changed_settings = Arc::new(AtomicBool::new(false));
+        let seen = changed_settings.clone();
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if sets_pragma(&ctx.action) {
+                seen.store(true, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }))
+        .map_err(sql_error)?;
+        let result = self.exec_on(&conn, req, &params, started);
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .map_err(sql_error)?;
+        if changed_settings.load(Ordering::Relaxed) {
+            // Settings belong to the connection, which the next request shares.
+            *conn = open_connection(&self.path(name))
+                .map_err(|e| ApiError::internal(format!("cannot reopen database [{name}]: {e}")))?;
+        }
+        result
+    }
+
+    fn exec_on(
+        &self,
+        conn: &Connection,
+        req: &SqlRequest,
+        params: &[SqlValue],
+        started: Instant,
+    ) -> Result<Value, ApiError> {
+        self.arm_timeout(conn)?;
 
         let before = conn.total_changes();
-        reset_last_insert_rowid(&conn);
+        reset_last_insert_rowid(conn);
         let result = if req.params.is_some() {
             conn.prepare(&req.sql)
                 .and_then(|mut s| s.execute(rusqlite::params_from_iter(params.iter())))
@@ -208,10 +249,10 @@ impl Databases {
         };
         if let Err(e) = result {
             // A failed batch can stop half-way inside its own BEGIN.
-            let _ = ensure_autocommit(&conn);
+            let _ = ensure_autocommit(conn);
             return Err(sql_error(e));
         }
-        ensure_autocommit(&conn)?;
+        ensure_autocommit(conn)?;
 
         Ok(json!({
             "took": started.elapsed().as_millis() as u64,
@@ -274,6 +315,33 @@ fn reset_last_insert_rowid(conn: &Connection) {
     // SAFETY: the handle belongs to `conn`, which the caller holds locked for
     // the whole call, and this setter only writes one integer on it.
     unsafe { rusqlite::ffi::sqlite3_set_last_insert_rowid(conn.handle(), 0) }
+}
+
+/// Pragmas whose argument selects what to report instead of setting something.
+const REPORTING_PRAGMAS: &[&str] = &[
+    "foreign_key_check",
+    "foreign_key_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "integrity_check",
+    "quick_check",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+];
+
+fn sets_pragma(action: &AuthAction<'_>) -> bool {
+    matches!(action, AuthAction::Pragma { pragma_name, pragma_value: Some(_) }
+        if !REPORTING_PRAGMAS.iter().any(|p| pragma_name.eq_ignore_ascii_case(p)))
+}
+
+fn refuse_settings(ctx: AuthContext<'_>) -> Authorization {
+    if sets_pragma(&ctx.action) {
+        Authorization::Deny
+    } else {
+        Authorization::Allow
+    }
 }
 
 /// Rolls back a transaction the request left open.
